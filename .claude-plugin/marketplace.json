@@ -1,0 +1,6 @@
+{
+  "name": "claude-pi-pipeliner",
+  "description": "Run Pipeliner pipelines in pi from Claude Code",
+  "owner": { "name": "Thanos Nokas" },
+  "plugins": [{ "name": "pi-pipeliner", "source": "./" }]
+}
