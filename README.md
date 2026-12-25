@@ -1,12 +1,6 @@
 # Claude Pi Pipeliner
 
-A Claude Code plugin that runs [Pipeliner](https://github.com/matrixlord/pi-pipeliner) pipelines. Pipeliner is the [pi](https://pi.dev) extension that runs multi-step LLM workflows. Type `/pipe` in Claude Code, as you do in pi, and watch the running steps and their time above the prompt:
-
-```
-Step "devback" (pipeline) – uberalles_loop 2/50 -> devback – 35m 53s
-Step "backend_development" (prompt) – backend_development_loop 2/20 -> backend_development – 2m 47s
-⠸  Running pipeline: uberalles
-```
+A Claude Code plugin that runs [Pipeliner](https://github.com/matrixlord/pi-pipeliner) pipelines. Pipeliner is the [pi](https://pi.dev) extension that runs multi-step LLM workflows. Type `/pipe` in Claude Code, as you do in pi, and watch the running steps and their time above the prompt.
 
 To write pipelines, see the [Pipeliner documentation](https://github.com/matrixlord/pi-pipeliner#readme).
 
