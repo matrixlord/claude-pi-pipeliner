@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { ChildPiece, On } from 'claude-code'
 
@@ -16,19 +16,22 @@ const BAND = {
   },
 } as const
 
-type Reply = object[] | { exit: number }
+const MINUTE = 60 * 1000
 
-function fakePi(on: On, replies: Record<string, Reply> | 'missing') {
+type Reply = object[] | { exit: number } | 'aborted'
+
+function fakePi(on: On, replies: Record<string, Reply> | 'missing', entrypoint = 'claude-desktop') {
   const sent: Record<string, unknown>[] = []
-  const pieces: ChildPiece[] = []
+  const pieces: (ChildPiece | 'aborted')[] = []
   let wake = () => {}
-  const push = (piece: ChildPiece) => {
+  const push = (piece: ChildPiece | 'aborted') => {
     pieces.push(piece)
     wake()
   }
   const say = (record: object) =>
     push({ stream: 'stdout', text: `${JSON.stringify(record)}\n` } as ChildPiece)
 
+  mock.env(on, { CLAUDE_CODE_ENTRYPOINT: entrypoint })
   on('command.register', () => ({ value: { command: 'pipe' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('process.open', () =>
@@ -41,6 +44,8 @@ function fakePi(on: On, replies: Record<string, Reply> | 'missing') {
 
     if (Array.isArray(reply)) {
       reply.forEach(say)
+    } else if (reply === 'aborted') {
+      push(reply)
     } else {
       push({ exit: { code: reply.exit, signal: null } })
     }
@@ -60,10 +65,24 @@ function fakePi(on: On, replies: Record<string, Reply> | 'missing') {
       })
     }
 
-    return { value: pieces.shift()! }
+    const piece = pieces.shift()!
+
+    return piece === 'aborted' ? { deny: piece } : { value: piece }
   })
 
   return { sent, say }
+}
+
+function fakeTranscript(on: On) {
+  const lines: object[] = []
+
+  on('ui.log', (_, e) => {
+    lines.push({ text: e.text, to: e.to })
+
+    return { value: undefined }
+  })
+
+  return { clock: mock.clock(on), lines }
 }
 
 const commands = (...names: string[]) => ({
@@ -164,4 +183,59 @@ describe('/pipe', () => {
     await $.session.start(start)
     expect((await pipe($, 'a')).text).toBe(fenced('Error: pi stopped (exit code 3)'))
   })
+
+  for (const entrypoint of ['claude-desktop', 'claude-desktop-3p']) {
+    test(`sends ${entrypoint} an empty line every 10 minutes until the pipeline ends`, async ($, on) => {
+      const pi = fakePi(on, { get_commands: [commands('pipe')] }, entrypoint)
+      const { clock, lines } = fakeTranscript(on)
+      const line = { text: '', to: 'transcript' }
+      await $.session.start(start)
+      const run = pipe($, 'a')
+      await until(() => pi.sent.length === 2)
+
+      await clock.advance(10 * MINUTE - 1)
+      expect(lines).toEqual([])
+      await clock.advance(1)
+      expect(lines).toEqual([line])
+      await clock.advance(10 * MINUTE)
+      expect(lines).toEqual([line, line])
+
+      pi.say(done)
+      await run
+      await clock.advance(60 * MINUTE)
+      expect(lines).toEqual([line, line])
+    })
+  }
+
+  test('sends the app no line after pi stops early', async ($, on) => {
+    fakePi(on, { get_commands: [commands('pipe')], prompt: { exit: 3 } })
+    const { clock, lines } = fakeTranscript(on)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await clock.advance(60 * MINUTE)
+    expect(lines).toEqual([])
+  })
+
+  test('sends the app no line after Esc or Stop', async ($, on) => {
+    fakePi(on, { get_commands: [commands('pipe')], prompt: 'aborted' })
+    const { clock, lines } = fakeTranscript(on)
+    await $.session.start(start)
+    await pipe($, 'a').catch(() => {})
+    await clock.advance(60 * MINUTE)
+    expect(lines).toEqual([])
+  })
+
+  for (const entrypoint of ['cli', 'claude-vscode']) {
+    test(`sends ${entrypoint} no empty line`, async ($, on) => {
+      const pi = fakePi(on, { get_commands: [commands('pipe')] }, entrypoint)
+      const { clock, lines } = fakeTranscript(on)
+      await $.session.start(start)
+      const run = pipe($, 'a')
+      await until(() => pi.sent.length === 2)
+      await clock.advance(60 * MINUTE)
+      expect(lines).toEqual([])
+      pi.say(done)
+      await run
+    })
+  }
 })

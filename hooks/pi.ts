@@ -5,6 +5,8 @@ import { answerDialog } from './dialog'
 import { latest } from './latest'
 import type { PiRecord } from './records'
 
+const KEEP_ALIVE_MS = 10 * 60 * 1000
+
 export async function runPipe(
   $: EngineInterface,
   args: string,
@@ -21,6 +23,7 @@ export async function runPipe(
     run.info = ''
   }
 
+  const isInApp = (await $.env.get('CLAUDE_CODE_ENTRYPOINT'))?.startsWith('claude-desktop')
   let token
 
   try {
@@ -77,6 +80,10 @@ export async function runPipe(
     }
   }
 
+  // The Claude app ends a session whose command runs about 16 minutes without a message, and what draw sends does not count.
+  // An empty line counts and shows nothing in the app, but a terminal and VS Code would show it
+  const keepAlive = isInApp ? $.clock.every(KEEP_ALIVE_MS, () => $.ui.log('')) : undefined
+
   try {
     await send({ id: 'commands', type: 'get_commands' })
 
@@ -111,6 +118,7 @@ export async function runPipe(
       void draw()
     }
   } finally {
+    keepAlive?.cancel()
     // Esc or Stop ends the read above, and pi and its steps with it
     await $.process.close({ token }).catch(() => {})
     await draw()

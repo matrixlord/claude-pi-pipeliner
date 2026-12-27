@@ -30,6 +30,8 @@ Run it in the project folder that holds your `.pi/pipelines/`. Press Esc (or Sto
 
 Errors in a pipeline, or about a missing Pipeliner step type, come from pi and are shown as they are. The plugin itself only reports when pi or Pipeliner is missing, or when pi stops before the pipeline ends.
 
+The Claude app ends a session whose command runs about 16 minutes without a message, so during a pipeline the plugin sends the app an empty one every 10 minutes. It shows nothing.
+
 The plugin sends nothing over the network itself. Your pipelines do what they do in pi.
 
 ## Development
