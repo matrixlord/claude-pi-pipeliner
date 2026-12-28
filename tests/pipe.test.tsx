@@ -1,6 +1,6 @@
-import { describe, expect, mock, test } from 'claude-code/testing'
+import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { ChildPiece, On } from 'claude-code'
+import type { ChildPiece, On, RenderSurface } from 'claude-code'
 
 const BAND = {
   plugin: 'pi-pipeliner',
@@ -16,73 +16,100 @@ const BAND = {
   },
 } as const
 
-const MINUTE = 60 * 1000
+type Reply = object[] | { exit: number }
+type Piece = ChildPiece | { fails: string }
 
-type Reply = object[] | { exit: number } | 'aborted'
-
-function fakePi(on: On, replies: Record<string, Reply> | 'missing', entrypoint = 'claude-desktop') {
+function fakePi(
+  on: On,
+  replies: Record<string, Reply> | 'missing',
+  { surfaces = [], attended = '1' }: { surfaces?: RenderSurface[]; attended?: string } = {},
+) {
   const sent: Record<string, unknown>[] = []
-  const pieces: (ChildPiece | 'aborted')[] = []
-  let wake = () => {}
-  const push = (piece: ChildPiece | 'aborted') => {
-    pieces.push(piece)
-    wake()
+  const children = new Map<string, { pieces: Piece[]; wake: () => void }>()
+  const push = (token: string, piece: Piece) => {
+    const child = children.get(token)!
+    child.pieces.push(piece)
+    child.wake()
   }
-  const say = (record: object) =>
-    push({ stream: 'stdout', text: `${JSON.stringify(record)}\n` } as ChildPiece)
+  const line = (record: object) =>
+    ({ stream: 'stdout', text: `${JSON.stringify(record)}\n` }) as ChildPiece
+  const say = (record: object, index = 0) => push([...children.keys()][index]!, line(record))
+  const fail = (reason: string) => push([...children.keys()][0]!, { fails: reason })
 
-  mock.env(on, { CLAUDE_CODE_ENTRYPOINT: entrypoint })
+  on('session.surfaces', () => ({ value: surfaces }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_CODE_SESSION_ATTENDED: attended } }))
   on('command.register', () => ({ value: { command: 'pipe' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('process.open', () =>
-    replies === 'missing' ? { deny: 'ENOENT' } : { value: { pid: 1 } },
+    replies === 'missing' ? { deny: 'ENOENT' } : { value: { pid: 7 } },
   )
   on('process.send', (_, e) => {
     const record = JSON.parse(e.text)
     sent.push(record)
+
+    if (!children.has(e.token)) {
+      children.set(e.token, { pieces: [], wake: () => {} })
+    }
+
     const reply = (replies !== 'missing' && replies[record.type]) || []
 
     if (Array.isArray(reply)) {
-      reply.forEach(say)
-    } else if (reply === 'aborted') {
-      push(reply)
+      reply.forEach(one => push(e.token, line(one)))
     } else {
-      push({ exit: { code: reply.exit, signal: null } })
+      push(e.token, { exit: { code: reply.exit, signal: null } } as ChildPiece)
     }
 
     return { value: undefined }
   })
-  on('process.end', () => {
-    push({ exit: { code: 0, signal: null } })
+  on('process.end', (_, e) => {
+    push(e.token, { exit: { code: 0, signal: null } } as ChildPiece)
 
     return { value: undefined }
   })
-  on('process.close', () => ({ value: undefined }))
-  on('process.read', async () => {
-    while (pieces.length === 0) {
+  on('process.close', (_, e) => {
+    push(e.token, { fails: 'aborted' })
+
+    return { value: undefined }
+  })
+  on('process.read', async (_, e) => {
+    const child = children.get(e.token)!
+
+    while (child.pieces.length === 0) {
       await new Promise<void>(resolve => {
-        wake = resolve
+        child.wake = resolve
       })
     }
 
-    const piece = pieces.shift()!
+    const piece = child.pieces.shift()!
 
-    return piece === 'aborted' ? { deny: piece } : { value: piece }
+    return 'fails' in piece ? { deny: piece.fails } : { value: piece }
   })
 
-  return { sent, say }
+  return { sent, say, fail }
 }
 
-function fakeTranscript(on: On) {
-  const lines: object[] = []
+function fakeSession(on: On) {
+  const logs: string[] = []
+  const notes: string[] = []
+  const tasks: object[] = []
 
   on('ui.log', (_, e) => {
-    lines.push({ text: e.text, to: e.to })
+    logs.push(e.text)
 
     return { value: undefined }
   })
+  on('session.append', (_, e, next) => {
+    notes.push(JSON.stringify(e.message))
 
-  return { clock: mock.clock(on), lines }
+    return next(e)
+  })
+  on('tool.call', (_, e) => {
+    tasks.push(e)
+
+    return { result: {}, text: '' }
+  })
+
+  return { logs, notes, tasks }
 }
 
 const commands = (...names: string[]) => ({
@@ -124,18 +151,19 @@ async function until(isTrue: () => boolean | Promise<boolean>) {
   expect(await isTrue()).toBe(true)
 }
 
-const fenced = (text: string) => `\n\`\`\`\`text\n${text}\n\`\`\`\``
-
 describe('/pipe', () => {
-  test('sends the whole input to pi, shows what pi sends and returns the last info', async ($, on) => {
+  test('returns at once, shows what pi sends and reports at the end', async ($, on) => {
     const pi = fakePi(on, {
       get_commands: [commands('pipe')],
       prompt: [widget(['⠋  Running']), notify('w', 'warning'), notify('Step 1'), notify('Step 2')],
     })
+    const { logs, notes, tasks } = fakeSession(on)
     await $.session.start(start)
-    const run = pipe($, '--debug a "b" $c')
-    await until(() => pi.sent.length === 2)
+    expect((await pipe($, '--debug a "b" $c')).text).toBe('Started')
+    await until(() => pi.sent.length === 2 && tasks.length === 1)
     expect(pi.sent[1]?.message).toBe('/pipe --debug a "b" $c')
+    expect(tasks[0]).toMatchObject({ tool: 'Bash', run_in_background: true })
+    expect((tasks[0] as { command: string }).command).toMatch(/kill -0 7 /)
 
     for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
       const ui = await $.ui.mount({ ...BAND, surface })
@@ -146,96 +174,164 @@ describe('/pipe', () => {
       await ui.unmount()
     }
 
+    expect(logs).toEqual([])
     pi.say(widget())
     pi.say(notify('Report\n  line'))
     pi.say(done)
-    expect((await run).text).toBe(fenced('Warning: w\n\nReport\n  line'))
+    await until(() => notes.length === 1)
+    expect(logs).toEqual(['Warning: w\n\nReport\n  line'])
+    expect(notes[0]).toMatch(/Report of \/pipe --debug a .*Report\\n  line/)
 
     const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
     expect(await ui.find({ type: 'Text', text: /Report|Running/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Button' })).toBeUndefined()
     await ui.unmount()
   })
 
-  test('returns the errors of pi', async ($, on) => {
-    fakePi(on, {
+  test('Stop ends the pipeline', async ($, on) => {
+    const pi = fakePi(on, {
       get_commands: [commands('pipe')],
-      prompt: [notify('Parse failed: x', 'error'), done],
+      prompt: [notify('w', 'warning')],
     })
-    await $.session.start(start)
-    expect((await pipe($, 'a')).text).toBe(fenced('Error: Parse failed: x'))
-  })
-
-  test('says when pi has no /pipe, and prompts no model', async ($, on) => {
-    const pi = fakePi(on, { get_commands: [commands('other')] })
-    await $.session.start(start)
-    expect((await pipe($, 'a')).text).toMatch(/pi has no \/pipe command/)
-    expect(pi.sent.length).toBe(1)
-  })
-
-  test('says when pi is missing', async ($, on) => {
-    fakePi(on, 'missing')
-    await $.session.start(start)
-    expect((await pipe($, 'a')).text).toMatch(/pi did not start/)
-  })
-
-  test('says when pi stops early', async ($, on) => {
-    fakePi(on, { get_commands: [commands('pipe')], prompt: { exit: 3 } })
-    await $.session.start(start)
-    expect((await pipe($, 'a')).text).toBe(fenced('Error: pi stopped (exit code 3)'))
-  })
-
-  for (const entrypoint of ['claude-desktop', 'claude-desktop-3p']) {
-    test(`sends ${entrypoint} an empty line every 10 minutes until the pipeline ends`, async ($, on) => {
-      const pi = fakePi(on, { get_commands: [commands('pipe')] }, entrypoint)
-      const { clock, lines } = fakeTranscript(on)
-      const line = { text: '', to: 'transcript' }
-      await $.session.start(start)
-      const run = pipe($, 'a')
-      await until(() => pi.sent.length === 2)
-
-      await clock.advance(10 * MINUTE - 1)
-      expect(lines).toEqual([])
-      await clock.advance(1)
-      expect(lines).toEqual([line])
-      await clock.advance(10 * MINUTE)
-      expect(lines).toEqual([line, line])
-
-      pi.say(done)
-      await run
-      await clock.advance(60 * MINUTE)
-      expect(lines).toEqual([line, line])
-    })
-  }
-
-  test('sends the app no line after pi stops early', async ($, on) => {
-    fakePi(on, { get_commands: [commands('pipe')], prompt: { exit: 3 } })
-    const { clock, lines } = fakeTranscript(on)
+    const { logs, notes } = fakeSession(on)
     await $.session.start(start)
     await pipe($, 'a')
-    await clock.advance(60 * MINUTE)
-    expect(lines).toEqual([])
+    await until(() => pi.sent.length === 2)
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    await until(async () => !!(await ui.find({ type: 'Text', text: 'Warning: w' })))
+    const button = await ui.find({ type: 'Button', text: 'Stop' })
+    await ui.press({ key: button!.key! })
+    await until(() => notes.length === 1)
+    expect(logs).toEqual(['Warning: w\n\nStopped'])
+    expect(await ui.find({ type: 'Button' })).toBeUndefined()
+    await ui.unmount()
   })
 
-  test('sends the app no line after Esc or Stop', async ($, on) => {
-    fakePi(on, { get_commands: [commands('pipe')], prompt: 'aborted' })
-    const { clock, lines } = fakeTranscript(on)
+  test('Stop works before pi answers', async ($, on) => {
+    fakePi(on, {})
+    const { logs, notes } = fakeSession(on)
     await $.session.start(start)
-    await pipe($, 'a').catch(() => {})
-    await clock.advance(60 * MINUTE)
-    expect(lines).toEqual([])
+    await pipe($, 'a')
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    await until(async () => !!(await ui.find({ type: 'Button', text: 'Stop' })))
+    await ui.press({ key: (await ui.find({ type: 'Button', text: 'Stop' }))!.key! })
+    await until(() => notes.length === 1)
+    expect(logs).toEqual(['Stopped'])
+    await ui.unmount()
   })
 
-  for (const entrypoint of ['cli', 'claude-vscode']) {
-    test(`sends ${entrypoint} no empty line`, async ($, on) => {
-      const pi = fakePi(on, { get_commands: [commands('pipe')] }, entrypoint)
-      const { clock, lines } = fakeTranscript(on)
+  test('Stop leaves another pipeline running', async ($, on) => {
+    const pi = fakePi(on, { get_commands: [commands('pipe')] })
+    const { logs, notes } = fakeSession(on)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => pi.sent.length === 2)
+    await pipe($, 'b')
+    await until(() => pi.sent.length === 4)
+    pi.say(notify('first'), 0)
+    pi.say(notify('second'), 1)
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    await until(async () => !!(await ui.find({ type: 'Text', text: 'second' })))
+    await until(async () => !!(await ui.find({ type: 'Text', text: 'first' })))
+    pi.say(notify('first again'), 0)
+    await until(async () => !!(await ui.find({ type: 'Text', text: 'first again' })))
+    const button = await ui.find({ type: 'Button', text: 'Stop' })
+    await ui.press({ key: button!.key! })
+    await until(() => notes.length === 1)
+    expect(logs).toEqual(['first again\n\nStopped'])
+    expect(await ui.find({ type: 'Text', text: 'second' })).toBeDefined()
+
+    pi.say(done, 1)
+    await until(() => notes.length === 2)
+    expect(logs[1]).toBe('second')
+    await ui.unmount()
+  })
+
+  test('reports a broken connection to pi as an error', async ($, on) => {
+    const pi = fakePi(on, { get_commands: [commands('pipe')] })
+    const { logs, notes } = fakeSession(on)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => pi.sent.length === 2)
+    pi.fail('EIO')
+    await until(() => notes.length === 1)
+    expect(logs.join('')).toMatch(/^Error: .*EIO/)
+  })
+
+  test('shows no empty report', async ($, on) => {
+    const pi = fakePi(on, { get_commands: [commands('pipe')], prompt: [done] })
+    const { logs, notes } = fakeSession(on)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => pi.sent.length === 2)
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    await until(async () => !(await ui.find({ type: 'Button' })))
+    await ui.unmount()
+    expect([...logs, ...notes]).toEqual([])
+  })
+
+  test('splits a report the app would drop', async ($, on) => {
+    const text = `${'x'.repeat(1500)}\n  ${'y'.repeat(1500)}\n${'z'.repeat(3000)}`
+    fakePi(on, { get_commands: [commands('pipe')], prompt: [notify(text), done] })
+    const { logs, notes } = fakeSession(on)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => notes.length === 1)
+    expect(logs).toEqual([
+      'x'.repeat(1500),
+      `  ${'y'.repeat(1500)}`,
+      'z'.repeat(2000),
+      'z'.repeat(1000),
+    ])
+  })
+
+  test('reports line by line in a terminal', async ($, on) => {
+    fakePi(on, { get_commands: [commands('pipe')], prompt: [notify('a\n\n  b'), done] }, { surfaces: ['terminal'] })
+    const { logs, notes } = fakeSession(on)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => notes.length === 1)
+    expect(logs).toEqual(['a', '  b'])
+  })
+
+  test('claude -p gets the report as the answer', async ($, on) => {
+    fakePi(on, { get_commands: [commands('pipe')], prompt: [notify('Report'), done] }, { attended: '0' })
+    const { logs, notes, tasks } = fakeSession(on)
+    await $.session.start(start)
+    expect((await pipe($, 'a')).text).toBe('\n````text\nReport\n````')
+    expect([...logs, ...notes, ...tasks]).toEqual([])
+  })
+
+  const failures: [string, Parameters<typeof fakePi>[1], RegExp, number][] = [
+    [
+      'the errors of pi',
+      { get_commands: [commands('pipe')], prompt: [notify('Parse failed: x', 'error'), done] },
+      /^Error: Parse failed: x$/,
+      2,
+    ],
+    ['that pi has no /pipe', { get_commands: [commands('other')] }, /pi has no \/pipe command/, 1],
+    ['that pi is missing', 'missing', /pi did not start/, 0],
+    [
+      'that pi stopped early',
+      { get_commands: [commands('pipe')], prompt: { exit: 3 } },
+      /^Error: pi stopped \(exit code 3\)$/,
+      2,
+    ],
+  ]
+
+  for (const [what, replies, line, count] of failures) {
+    test(`reports ${what}`, async ($, on) => {
+      const pi = fakePi(on, replies)
+      const { logs, notes } = fakeSession(on)
       await $.session.start(start)
-      const run = pipe($, 'a')
-      await until(() => pi.sent.length === 2)
-      await clock.advance(60 * MINUTE)
-      expect(lines).toEqual([])
-      pi.say(done)
-      await run
+      await pipe($, 'a')
+      await until(() => notes.length === 1)
+      expect(logs.join('\n')).toMatch(line)
+      expect(pi.sent.length).toBe(count)
     })
   }
 })

@@ -5,14 +5,30 @@ import { answerDialog } from './dialog'
 import { latest } from './latest'
 import type { PiRecord } from './records'
 
-const KEEP_ALIVE_MS = 10 * 60 * 1000
+const stopped = new Set<string>()
+
+export function stopPipe($: EngineInterface, run: Run) {
+  stopped.add(run.id)
+
+  return $.process.close({ token: run.token })
+}
 
 export async function runPipe(
   $: EngineInterface,
   args: string,
   show: (run: Run) => Promise<unknown>,
+  onStart?: (pid: number) => void,
 ): Promise<string> {
-  const run: Run = { id: crypto.randomUUID(), messages: [], info: '', widgets: {} }
+  let child
+
+  try {
+    child = await $.process.open({ argv: ['pi', '--mode', 'rpc'] })
+  } catch (error) {
+    return `Error: pi did not start. Is it installed? https://pi.dev\n${(error as Error).message}`
+  }
+
+  const { token, pid } = child
+  const run: Run = { id: crypto.randomUUID(), token, messages: [], info: '', widgets: {} }
   const draw = latest(() =>
     show({ ...run, messages: [...run.messages], widgets: { ...run.widgets } }),
   )
@@ -21,15 +37,6 @@ export async function runPipe(
   const keep = (message = '') => {
     run.messages.push(...[run.info, message].map(text => text.trim()).filter(Boolean))
     run.info = ''
-  }
-
-  const isInApp = (await $.env.get('CLAUDE_CODE_ENTRYPOINT'))?.startsWith('claude-desktop')
-  let token
-
-  try {
-    token = (await $.process.open({ argv: ['pi', '--mode', 'rpc'] })).token
-  } catch (error) {
-    return `Error: pi did not start. Is it installed? https://pi.dev\n${(error as Error).message}`
   }
 
   // A failed write means pi stopped, which the read loop reports
@@ -80,17 +87,29 @@ export async function runPipe(
     }
   }
 
-  // The Claude app ends a session whose command runs about 16 minutes without a message, and what draw sends does not count.
-  // An empty line counts and shows nothing in the app, but a terminal and VS Code would show it
-  const keepAlive = isInApp ? $.clock.every(KEEP_ALIVE_MS, () => $.ui.log('')) : undefined
-
   try {
+    if (pid) {
+      onStart?.(pid)
+    }
+
+    void draw()
     await send({ id: 'commands', type: 'get_commands' })
 
     let unread = ''
 
     for (;;) {
-      const piece = await $.process.read({ token })
+      // Stop closes the token, which ends the read
+      const piece = await $.process.read({ token }).catch((error: Error) => ({ error }))
+
+      if ('error' in piece) {
+        const isStopped = stopped.delete(run.id)
+
+        if (!isDone) {
+          keep(isStopped ? 'Stopped' : `Error: ${piece.error.message}`)
+        }
+
+        return run.messages.join('\n\n')
+      }
 
       if ('exit' in piece) {
         if (!isDone) {
@@ -118,8 +137,6 @@ export async function runPipe(
       void draw()
     }
   } finally {
-    keepAlive?.cancel()
-    // Esc or Stop ends the read above, and pi and its steps with it
     await $.process.close({ token }).catch(() => {})
     await draw()
   }
