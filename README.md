@@ -46,5 +46,3 @@ The plugin sends nothing over the network itself. Your pipelines do what they do
 claude plugin validate .
 claude plugin test .
 ```
-
-Tested with Claude Code 2.1.358 and pi 1.12.0.
