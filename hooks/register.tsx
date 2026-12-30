@@ -22,8 +22,10 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'pipe' }, async ($, e) => {
-    const run = async (onStart?: (pid: number) => void) => {
+    const attempt = async (isHeld: boolean, trusted?: string) => {
       const ids = new Set<string>()
+      let releaseSession = () => {}
+      let releaseUpdate = () => {}
 
       const show = (one: Run) => {
         ids.add(one.id)
@@ -35,27 +37,42 @@ export const register: Register = on => {
         )
       }
 
+      const hold = (pid: number) => {
+        releaseSession = holdSession($, pid, e.args)
+        releaseUpdate = holdUpdate($, pid, e.args)
+      }
+
       try {
-        return await runPipe($, e.args, show, onStart)
+        const result = await runPipe($, e.args, show, {
+          trusted,
+          onStart: isHeld ? hold : undefined,
+        })
+
+        if (result.isRefused) {
+          releaseSession()
+        }
+
+        return result
       } catch (error) {
-        return `Error: ${(error as Error).message}`
+        return { text: `Error: ${(error as Error).message}` }
       } finally {
+        releaseUpdate()
         await update($, runs, list => list.filter(one => !ids.has(one.id)))
       }
     }
 
-    // Nobody is there under claude -p, which exits when the command returns
-    if ((await $.process.hookEnv()).CLAUDE_CODE_SESSION_ATTENDED === '0') {
-      return { text: `\n\`\`\`\`text\n${await run()}\n\`\`\`\`` }
+    const run = async (isHeld: boolean) => {
+      const { text, approved } = await attempt(isHeld)
+
+      return approved ? (await attempt(isHeld, approved)).text : text
     }
 
-    let release = () => {}
+    // Nobody is there under claude -p, which exits when the command returns
+    if ((await $.process.hookEnv()).CLAUDE_CODE_SESSION_ATTENDED === '0') {
+      return { text: `\n\`\`\`\`text\n${await run(false)}\n\`\`\`\`` }
+    }
 
-    void run(pid => {
-      holdSession($, pid, e.args)
-      release = holdUpdate($, pid, e.args)
-    })
-      .finally(() => release())
+    void run(true)
       .then(text => report($, e.args, text))
       .catch(error => $.ui.log(String(error), { to: 'debug' }))
 

@@ -16,14 +16,26 @@ const BAND = {
   },
 } as const
 
+type Question = { question: string; options: readonly { label: string }[] }
 type Reply = object[] | { exit: number }
 type Piece = ChildPiece | { fails: string }
 
 function fakePi(
   on: On,
   replies: Record<string, Reply> | 'missing',
-  { surfaces = [], attended = '1' }: { surfaces?: RenderSurface[]; attended?: string } = {},
+  {
+    surfaces = [],
+    attended = '1',
+    approved,
+    cannotEnd = false,
+  }: {
+    surfaces?: RenderSurface[]
+    attended?: string
+    approved?: Reply
+    cannotEnd?: boolean
+  } = {},
 ) {
+  const opened: Record<string, unknown>[] = []
   const sent: Record<string, unknown>[] = []
   const children = new Map<string, { pieces: Piece[]; wake: () => void }>()
   const push = (token: string, piece: Piece) => {
@@ -34,15 +46,19 @@ function fakePi(
   const line = (record: object) =>
     ({ stream: 'stdout', text: `${JSON.stringify(record)}\n` }) as ChildPiece
   const say = (record: object, index = 0) => push([...children.keys()][index]!, line(record))
+  const exit = (code: number) =>
+    push([...children.keys()][0]!, { exit: { code, signal: null } } as ChildPiece)
   const fail = (reason: string) => push([...children.keys()][0]!, { fails: reason })
 
   on('session.surfaces', () => ({ value: surfaces }))
   on('process.hookEnv', () => ({ value: { CLAUDE_CODE_SESSION_ATTENDED: attended } }))
   on('command.register', () => ({ value: { command: 'pipe' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('process.open', () =>
-    replies === 'missing' ? { deny: 'ENOENT' } : { value: { pid: 7 } },
-  )
+  on('process.open', (_, e) => {
+    opened.push({ argv: e.argv, cwd: e.cwd })
+
+    return replies === 'missing' ? { deny: 'ENOENT' } : { value: { pid: 6 + opened.length } }
+  })
   on('process.send', (_, e) => {
     const record = JSON.parse(e.text)
     sent.push(record)
@@ -51,7 +67,11 @@ function fakePi(
       children.set(e.token, { pieces: [], wake: () => {} })
     }
 
-    const reply = (replies !== 'missing' && replies[record.type]) || []
+    const isApproved = (opened[children.size - 1]?.argv as string[]).includes('--approve')
+    const reply =
+      (isApproved && record.type === 'prompt' && approved) ||
+      (replies !== 'missing' && replies[record.type]) ||
+      []
 
     if (Array.isArray(reply)) {
       reply.forEach(one => push(e.token, line(one)))
@@ -62,6 +82,10 @@ function fakePi(
     return { value: undefined }
   })
   on('process.end', (_, e) => {
+    if (cannotEnd) {
+      return { deny: 'EPIPE' }
+    }
+
     push(e.token, { exit: { code: 0, signal: null } } as ChildPiece)
 
     return { value: undefined }
@@ -85,16 +109,31 @@ function fakePi(
     return 'fails' in piece ? { deny: piece.fails } : { value: piece }
   })
 
-  return { sent, say, fail }
+  return { sent, opened, say, exit, fail }
 }
 
 function fakeSession(
   on: On,
-  { monitorStart, denied }: { monitorStart?: Promise<void>; denied?: string } = {},
+  {
+    monitorStart,
+    denied,
+    missing,
+    answer,
+    answered,
+    ...folder
+  }: {
+    monitorStart?: Promise<void>
+    denied?: string
+    missing?: string
+    answer?: string
+    answered?: Promise<void>
+    place?: string
+  } = {},
 ) {
   const logs: string[] = []
   const notes: string[] = []
   const tasks: Record<string, unknown>[] = []
+  const questions: Question[] = []
   const clock = mock.clock(on)
 
   on('ui.log', (_, e) => {
@@ -108,16 +147,38 @@ function fakeSession(
     return next(e)
   })
   on('tool.call', async (_, e) => {
+    if (e.tool === 'AskUserQuestion') {
+      const question = e.questions[0]!
+      questions.push(question)
+      await answered
+
+      return answer === undefined
+        ? { deny: 'dismissed' }
+        : { result: { questions: e.questions, answers: { [question.question]: answer } }, text: '' }
+    }
+
     const taskId = `t${tasks.push(e)}`
 
     if (e.tool === 'Monitor') {
       await monitorStart
     }
 
-    return e.tool === denied ? { deny: 'refused' } : { result: { taskId }, text: '' }
+    if (e.tool === missing) {
+      throw new Error(`No such tool: ${missing}`)
+    }
+
+    return e.tool === denied ? { deny: 'refused' } : { result: { taskId, backgroundTaskId: taskId }, text: '' }
+  })
+  on('fs.stat', (_, e) => {
+    const realPath = 'place' in folder ? folder.place : e.path
+    const stat = { kind: 'dir', size: 0, mtimeMs: 0, isLink: realPath !== e.path } as const
+
+    return realPath
+      ? { value: e.resolve ? { ...stat, realPath } : stat }
+      : { deny: 'ENOENT' }
   })
 
-  return { logs, notes, tasks, clock }
+  return { logs, notes, tasks, questions, clock }
 }
 
 const commands = (...names: string[]) => ({
@@ -152,8 +213,17 @@ const pipe = ($: Engine, args: string) =>
     presentation: { isFullscreen: false, columns: 100 },
   })
 
+const stops = (tasks: Record<string, unknown>[]) =>
+  tasks.filter(task => task.tool === 'TaskStop').map(task => task.task_id)
+
+async function settle() {
+  for (let turn = 0; turn < 2000; turn += 1) {
+    await Promise.resolve()
+  }
+}
+
 async function until(isTrue: () => boolean | Promise<boolean>) {
-  for (let turn = 0; turn < 500 && !(await isTrue()); turn += 1) {
+  for (let turn = 0; turn < 2000 && !(await isTrue()); turn += 1) {
     await Promise.resolve()
   }
   expect(await isTrue()).toBe(true)
@@ -375,6 +445,200 @@ describe('/pipe', () => {
     await $.session.start(start)
     expect((await pipe($, 'a')).text).toBe('\n````text\nReport\n````')
     expect([...logs, ...notes, ...tasks]).toEqual([])
+  })
+
+  const refusal =
+    'Pipelines run only in trusted projects. To trust /my, start pi there, run /trust and restart pi.'
+  const untrusted = {
+    get_commands: [commands('pipe')],
+    prompt: [widget(['Another extension']), notify(refusal, 'error'), done],
+  }
+  const answers = { answer: 'Trust and run' }
+
+  test('runs an untrusted project once after the person trusts it', async ($, on) => {
+    const pi = fakePi(on, untrusted, { approved: [notify('Report'), done] })
+    const { logs, notes, tasks, questions } = fakeSession(on, answers)
+    const states: string[] = []
+    on('state.set', (_, e, next) => {
+      states.push(JSON.stringify(e))
+
+      return next(e)
+    })
+    await $.session.start(start)
+    await pipe($, ' --debug a "b"')
+    await until(() => notes.length === 1 && tasks.length === 7)
+    expect(questions.length).toBe(1)
+    expect(questions[0]?.question).toBe(
+      'Trust this project for one run of a?\n/my\npi can load project settings, install packages and run project code. This choice is not saved.',
+    )
+    expect(questions[0]?.options.map(option => option.label)).toEqual(['Trust and run', 'Cancel'])
+    expect(pi.opened[0]?.argv).toEqual(['pi', '--mode', 'rpc'])
+    expect(pi.opened.slice(1)).toEqual([{ argv: ['pi', '--mode', 'rpc', '--approve'], cwd: '/my' }])
+    expect(pi.sent[3]?.message).toBe('/pipe  --debug a "b"')
+    expect(logs).toEqual(['Report'])
+    expect(states.join()).toMatch(/Report/)
+    expect(states.join()).not.toMatch(/Error/)
+    expect(tasks.filter(task => task.tool === 'Bash').map(task => task.command)).toEqual([
+      expect.stringMatching(/kill -0 7 /),
+      expect.stringMatching(/kill -0 8 /),
+    ])
+    expect(stops(tasks).sort()).toEqual(['t1', 't2', `t${tasks.findLastIndex(task => task.tool === 'Monitor') + 1}`])
+  })
+
+  for (const answer of ['Cancel', 'something else', undefined]) {
+    test(`does not run an untrusted project after ${answer ?? 'a dismissed question'}`, async ($, on) => {
+      const pi = fakePi(on, untrusted)
+      const { logs, notes, tasks, questions } = fakeSession(on, { answer })
+      await $.session.start(start)
+      await pipe($, ' a')
+      await until(() => notes.length === 1 && tasks.length === 4)
+      expect(questions[0]?.question).toMatch(/ run of a\?/)
+      expect(logs).toEqual([`Error: ${refusal}`])
+      expect([questions.length, pi.opened.length]).toEqual([1, 1])
+      expect(stops(tasks).sort()).toEqual(['t1', 't2'])
+    })
+  }
+
+  test('does not run an untrusted project under claude -p', async ($, on) => {
+    const pi = fakePi(on, untrusted, { attended: '0' })
+    const { tasks } = fakeSession(on)
+    await $.session.start(start)
+    expect((await pipe($, 'a')).text).toBe(`\n\`\`\`\`text\nError: ${refusal}\n\`\`\`\``)
+    expect([pi.opened.length, tasks.length]).toEqual([1, 0])
+  })
+
+  for (const [what, place] of [
+    ['moved', undefined],
+    ['replaced by a link', '/other'],
+  ]) {
+    test(`does not run a project folder that was ${what}`, async ($, on) => {
+      const pi = fakePi(on, untrusted)
+      const { logs, notes } = fakeSession(on, { ...answers, place })
+      await $.session.start(start)
+      await pipe($, 'a')
+      await until(() => notes.length === 1)
+      expect(logs.join('')).toBe(
+        'Error: The project folder changed. Run the command again in the correct folder.',
+      )
+      expect(pi.opened.length).toBe(1)
+    })
+  }
+
+  test('asks for trust only once', async ($, on) => {
+    const pi = fakePi(on, untrusted)
+    const { logs, notes, questions } = fakeSession(on, answers)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => notes.length === 1)
+    expect(logs).toEqual([`Error: ${refusal}`])
+    expect([questions.length, pi.opened.length]).toEqual([1, 2])
+  })
+
+  for (const [what, message, type, line] of [
+    ['a longer error', `x ${refusal}`, 'error', `Error: x ${refusal}`],
+    ['an error with more behind it', `${refusal} x`, 'error', `Error: ${refusal} x`],
+    ['an info', refusal, 'info', refusal],
+  ] as const) {
+    test(`does not ask for trust because of ${what}`, async ($, on) => {
+      const pi = fakePi(on, {
+        get_commands: [commands('pipe')],
+        prompt: [notify(message, type), done],
+      })
+      const { logs, notes, questions } = fakeSession(on, answers)
+      await $.session.start(start)
+      await pipe($, 'a')
+      await until(() => notes.length === 1)
+      expect(logs).toEqual([line])
+      expect([questions.length, pi.opened.length]).toEqual([0, 1])
+    })
+  }
+
+  test('Stop ends the run while the question is open', async ($, on) => {
+    let sayAnswer = () => {}
+    const pi = fakePi(on, untrusted)
+    const { logs, notes, tasks, questions } = fakeSession(on, {
+      ...answers,
+      answered: new Promise(resolve => {
+        sayAnswer = resolve
+      }),
+    })
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => questions.length === 1)
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    await until(async () => !!(await ui.find({ type: 'Button', text: 'Stop' })))
+    await ui.press({ key: (await ui.find({ type: 'Button', text: 'Stop' }))!.key! })
+    await until(() => notes.length === 1)
+    sayAnswer()
+    await settle()
+    expect(logs).toEqual(['Stopped'])
+    expect([notes.length, pi.opened.length]).toEqual([1, 1])
+    expect(stops(tasks).sort()).toEqual(['t1', 't2'])
+    await ui.unmount()
+  })
+
+  test('reports that pi stopped while the question is open', async ($, on) => {
+    const pi = fakePi(on, untrusted)
+    const { logs, notes, questions } = fakeSession(on, { answered: new Promise(() => {}) })
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => questions.length === 1)
+    pi.exit(3)
+    await until(() => notes.length === 1)
+    expect(logs).toEqual(['Error: pi stopped (exit code 3)'])
+    expect(pi.opened.length).toBe(1)
+  })
+
+  test('Stop wins while pi ends after the person trusts the project', async ($, on) => {
+    const pi = fakePi(on, untrusted, { cannotEnd: true })
+    const { logs, notes, questions } = fakeSession(on, answers)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => questions.length === 1)
+    await settle()
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    await ui.press({ key: (await ui.find({ type: 'Button', text: 'Stop' }))!.key! })
+    await until(() => notes.length === 1)
+    expect(logs).toEqual(['Stopped'])
+    expect(pi.opened.length).toBe(1)
+    await ui.unmount()
+  })
+
+  for (const [tool, how, stopped] of [
+    ['Bash', 'denied', ['t2']],
+    ['Bash', 'missing', ['t2']],
+    ['TaskStop', 'denied', ['t1', 't2']],
+    ['TaskStop', 'missing', ['t1', 't2']],
+  ] as const) {
+    test(`logs that ${tool} was ${how} for the background task`, async ($, on) => {
+      fakePi(on, untrusted)
+      const { logs, notes, tasks } = fakeSession(on, { [how]: tool })
+      await $.session.start(start)
+      await pipe($, 'a')
+      await until(() => notes.length === 1)
+      await settle()
+      expect(logs.filter(line => line.startsWith('No background task: ')).length).toBe(1)
+      expect(stops(tasks).sort()).toEqual(stopped)
+    })
+  }
+
+  test('logs that Bash is missing in a trusted project', async ($, on) => {
+    fakePi(on, { get_commands: [commands('pipe')], prompt: [notify('Report'), done] })
+    const { logs, notes } = fakeSession(on, { missing: 'Bash' })
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => notes.length === 1)
+    await settle()
+    expect(logs.filter(line => line.startsWith('No background task: ')).length).toBe(1)
+  })
+
+  test('reports a failure of the plugin', async ($, on) => {
+    fakePi(on, { get_commands: [commands('pipe')], prompt: [done] }, { cannotEnd: true })
+    const { logs, notes } = fakeSession(on)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => notes.length === 1)
+    expect(logs.join('')).toMatch(/^Error: .*EPIPE/)
   })
 
   const failures: [string, Parameters<typeof fakePi>[1], RegExp, number][] = [

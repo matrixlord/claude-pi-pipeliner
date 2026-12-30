@@ -1,11 +1,14 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Run } from '../types'
-import { answerDialog } from './dialog'
+import { answerDialog, askTrust, isInPlace } from './dialog'
 import { latest } from './latest'
 import type { PiRecord } from './records'
 
 const stopped = new Set<string>()
+
+const REFUSAL =
+  /^Pipelines run only in trusted projects\. To trust (.+), start pi there, run \/trust and restart pi\.$/
 
 export function stopPipe($: EngineInterface, run: Run) {
   stopped.add(run.id)
@@ -17,14 +20,20 @@ export async function runPipe(
   $: EngineInterface,
   args: string,
   show: (run: Run) => Promise<unknown>,
-  onStart?: (pid: number) => void,
-): Promise<string> {
+  { trusted, onStart }: { trusted?: string; onStart?: (pid: number) => void } = {},
+): Promise<{ text: string; isRefused?: boolean; approved?: string }> {
   let child
 
   try {
-    child = await $.process.open({ argv: ['pi', '--mode', 'rpc'] })
+    child = await $.process.open(
+      trusted
+        ? { argv: ['pi', '--mode', 'rpc', '--approve'], cwd: trusted }
+        : { argv: ['pi', '--mode', 'rpc'] },
+    )
   } catch (error) {
-    return `Error: pi did not start. Is it installed? https://pi.dev\n${(error as Error).message}`
+    return {
+      text: `Error: pi did not start. Is it installed? https://pi.dev\n${(error as Error).message}`,
+    }
   }
 
   const { token, pid } = child
@@ -44,11 +53,25 @@ export async function runPipe(
     $.process.send({ token, text: `${JSON.stringify(record)}\n` }).catch(() => {})
 
   let isDone = false
+  let isRefused = false
+  let approved: string | undefined
 
   const finish = async (error?: string) => {
     isDone = true
     keep(error)
     await $.process.end({ token })
+  }
+
+  // pi stays open meanwhile, which keeps the session as during a pipeline
+  const decide = async (project: string, refusal: string) => {
+    if (!(await askTrust($, args, project))) {
+      await finish(`Error: ${refusal}`)
+    } else if (!(await isInPlace($, project))) {
+      await finish('Error: The project folder changed. Run the command again in the correct folder.')
+    } else {
+      approved = project
+      await $.process.end({ token })
+    }
   }
 
   const receive = async (record: PiRecord) => {
@@ -65,11 +88,20 @@ export async function runPipe(
         )
       }
     } else if (record.type === 'response' && record.id === 'pipe') {
-      await finish()
+      if (!isRefused) {
+        await finish()
+      }
     } else if (record.type === 'extension_ui_request') {
       if (record.method === 'notify') {
         if (record.notifyType === 'error') {
-          keep(`Error: ${record.message}`)
+          const project = trusted ? undefined : REFUSAL.exec(record.message)?.[1]
+
+          if (project) {
+            isRefused = true
+            void decide(project, record.message).catch(() => {})
+          } else {
+            keep(`Error: ${record.message}`)
+          }
         } else if (record.notifyType === 'warning') {
           keep(`Warning: ${record.message}`)
         } else {
@@ -108,15 +140,15 @@ export async function runPipe(
           keep(isStopped ? 'Stopped' : `Error: ${piece.error.message}`)
         }
 
-        return run.messages.join('\n\n')
+        return { text: run.messages.join('\n\n'), isRefused }
       }
 
       if ('exit' in piece) {
-        if (!isDone) {
+        if (!isDone && !approved) {
           keep(`Error: pi stopped (${piece.exit.signal ?? `exit code ${piece.exit.code}`})`)
         }
 
-        return run.messages.join('\n\n')
+        return { text: run.messages.join('\n\n'), isRefused, approved }
       }
 
       if (!('text' in piece)) {
