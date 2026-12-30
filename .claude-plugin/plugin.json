@@ -1,6 +1,6 @@
 {
   "name": "pi-pipeliner",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Run Pipeliner pipelines in pi from Claude Code and watch them live",
   "author": { "name": "Thanos Nokas" },
   "repository": "https://github.com/matrixlord/claude-pi-pipeliner",

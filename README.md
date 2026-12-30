@@ -36,6 +36,8 @@ Errors in a pipeline, or about a missing Pipeliner step type, come from pi and a
 
 The Claude app pauses a hidden session that has been idle for 30 minutes, which would cancel the pipeline. The app does not do this while a background task runs, so the plugin starts one that waits for pi to end.
 
+The app also restarts itself to update when nobody uses it, which would cancel the pipeline too. It expects background commands to survive that, so the plugin also keeps a Monitor running, which the app waits for.
+
 The plugin sends nothing over the network itself. Your pipelines do what they do in pi.
 
 ## Development
@@ -45,4 +47,4 @@ claude plugin validate .
 claude plugin test .
 ```
 
-Tested with Claude Code 2.1.355 and pi 1.12.0.
+Tested with Claude Code 2.1.358 and pi 1.12.0.

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { ChildPiece, On, RenderSurface } from 'claude-code'
 
@@ -88,10 +88,14 @@ function fakePi(
   return { sent, say, fail }
 }
 
-function fakeSession(on: On) {
+function fakeSession(
+  on: On,
+  { monitorStart, denied }: { monitorStart?: Promise<void>; denied?: string } = {},
+) {
   const logs: string[] = []
   const notes: string[] = []
-  const tasks: object[] = []
+  const tasks: Record<string, unknown>[] = []
+  const clock = mock.clock(on)
 
   on('ui.log', (_, e) => {
     logs.push(e.text)
@@ -103,13 +107,17 @@ function fakeSession(on: On) {
 
     return next(e)
   })
-  on('tool.call', (_, e) => {
-    tasks.push(e)
+  on('tool.call', async (_, e) => {
+    const taskId = `t${tasks.push(e)}`
 
-    return { result: {}, text: '' }
+    if (e.tool === 'Monitor') {
+      await monitorStart
+    }
+
+    return e.tool === denied ? { deny: 'refused' } : { result: { taskId }, text: '' }
   })
 
-  return { logs, notes, tasks }
+  return { logs, notes, tasks, clock }
 }
 
 const commands = (...names: string[]) => ({
@@ -160,10 +168,10 @@ describe('/pipe', () => {
     const { logs, notes, tasks } = fakeSession(on)
     await $.session.start(start)
     expect((await pipe($, '--debug a "b" $c')).text).toBe('Started')
-    await until(() => pi.sent.length === 2 && tasks.length === 1)
+    await until(() => pi.sent.length === 2 && tasks.length === 2)
     expect(pi.sent[1]?.message).toBe('/pipe --debug a "b" $c')
     expect(tasks[0]).toMatchObject({ tool: 'Bash', run_in_background: true })
-    expect((tasks[0] as { command: string }).command).toMatch(/kill -0 7 /)
+    expect(tasks[0]?.command).toMatch(/kill -0 7 /)
 
     for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
       const ui = await $.ui.mount({ ...BAND, surface })
@@ -186,6 +194,69 @@ describe('/pipe', () => {
     expect(await ui.find({ type: 'Text', text: /Report|Running/ })).toBeUndefined()
     expect(await ui.find({ type: 'Button' })).toBeUndefined()
     await ui.unmount()
+  })
+
+  test('keeps the app from restarting until the pipeline ends', async ($, on) => {
+    const pi = fakePi(on, { get_commands: [commands('pipe')] })
+    const { notes, tasks, clock } = fakeSession(on)
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => tasks.length === 2)
+    expect(tasks[1]).toMatchObject({ tool: 'Monitor', timeout_ms: 1800000 })
+    expect(tasks[1]?.command).toMatch(/kill -0 7 .*sleep 60$/)
+
+    await clock.advance(29 * 60 * 1000)
+    await until(() => tasks.length === 4)
+    expect(tasks[2]).toMatchObject({ tool: 'Monitor' })
+    expect(tasks[3]).toMatchObject({ tool: 'TaskStop', task_id: 't2' })
+
+    await clock.advance(25 * 60 * 1000)
+    await until(() => tasks.length === 6)
+    expect(tasks[5]).toMatchObject({ tool: 'TaskStop', task_id: 't3' })
+
+    pi.say(notify('done'))
+    pi.say(done)
+    await until(() => notes.length === 1 && tasks.length === 7)
+    expect(tasks[6]).toMatchObject({ tool: 'TaskStop', task_id: 't5' })
+
+    await clock.advance(60 * 60 * 1000)
+    expect(tasks.length).toBe(7)
+  })
+
+  for (const [denied, count] of [
+    ['Monitor', 2],
+    ['TaskStop', 3],
+  ] as const) {
+    test(`logs why ${denied} was denied`, async ($, on) => {
+      const pi = fakePi(on, { get_commands: [commands('pipe')] })
+      const { logs, notes, tasks } = fakeSession(on, { denied })
+      await $.session.start(start)
+      await pipe($, 'a')
+      await until(() => pi.sent.length === 2 && tasks.length === 2)
+      pi.say(notify('done'))
+      pi.say(done)
+      await until(() => notes.length === 1 && logs.length === 2)
+      expect([...logs].sort()).toEqual(['No update hold: refused', 'done'])
+      expect(tasks.length).toBe(count)
+    })
+  }
+
+  test('stops a Monitor that starts after the pipeline ended', async ($, on) => {
+    let startMonitor = () => {}
+    fakePi(on, { get_commands: [commands('pipe')], prompt: [notify('done'), done] })
+    const { notes, tasks } = fakeSession(on, {
+      monitorStart: new Promise(resolve => {
+        startMonitor = resolve
+      }),
+    })
+    await $.session.start(start)
+    await pipe($, 'a')
+    await until(() => notes.length === 1)
+    expect(tasks.length).toBe(2)
+
+    startMonitor()
+    await until(() => tasks.length === 3)
+    expect(tasks[2]).toMatchObject({ tool: 'TaskStop', task_id: 't2' })
   })
 
   test('Stop ends the pipeline', async ($, on) => {

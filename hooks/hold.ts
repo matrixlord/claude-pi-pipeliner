@@ -18,3 +18,50 @@ export function holdSession($: EngineInterface, pid: number, args: string) {
     })
     .then(({ deny }) => deny && log(deny), log)
 }
+
+const RENEW_MS = 25 * 60 * 1000
+
+// The app updates and restarts itself while only background shells run, because they survive that. pi does not.
+// A Monitor does not either, so the app waits for it. It ends after 30 minutes and wakes Claude, unless stopped before.
+// The last sleep leaves time to stop it when pi ends
+export function holdUpdate($: EngineInterface, pid: number, args: string) {
+  const log = (reason: unknown) => $.ui.log(`No update hold: ${reason}`, { to: 'debug' })
+  let isDone = false
+  let current: string | undefined
+
+  const stop = async (id?: string) => {
+    if (id) {
+      const { deny } = await $.tool.call({ tool: 'TaskStop', task_id: id })
+
+      if (deny) {
+        log(deny)
+      }
+    }
+  }
+
+  const renew = async () => {
+    const { deny, result } = await $.tool.call({
+      tool: 'Monitor',
+      command: `${waitFor(pid)}; sleep 60`,
+      description: `Pipeline: ${args}`,
+      timeout_ms: 30 * 60 * 1000,
+    })
+
+    if (deny) {
+      return log(deny)
+    }
+
+    const last = current
+    current = (result as { taskId: string }).taskId
+    await stop(isDone ? current : last)
+  }
+
+  void renew().catch(log)
+  const timer = $.clock.every(RENEW_MS, () => void renew().catch(log))
+
+  return () => {
+    isDone = true
+    timer.cancel()
+    void stop(current).catch(log)
+  }
+}

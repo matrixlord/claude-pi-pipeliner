@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { Run } from '../types'
-import { holdSession } from './hold'
+import { holdSession, holdUpdate } from './hold'
 import { runPipe, stopPipe } from './pi'
 import { report } from './report'
 
@@ -49,7 +49,13 @@ export const register: Register = on => {
       return { text: `\n\`\`\`\`text\n${await run()}\n\`\`\`\`` }
     }
 
-    void run(pid => holdSession($, pid, e.args))
+    let release = () => {}
+
+    void run(pid => {
+      holdSession($, pid, e.args)
+      release = holdUpdate($, pid, e.args)
+    })
+      .finally(() => release())
       .then(text => report($, e.args, text))
       .catch(error => $.ui.log(String(error), { to: 'debug' }))
 
